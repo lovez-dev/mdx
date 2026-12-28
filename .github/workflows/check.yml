@@ -1,0 +1,84 @@
+name: Check
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**/*.md', 'docs/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  platforms:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      os: ${{ steps.select.outputs.os }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Manual pre-release checks and unknown bases always use all four runners.
+          os='["ubuntu-24.04","ubuntu-24.04-arm","macos-15","windows-2022"]'
+          platform_files=(
+            build.zig build.zig.zon .github/workflows
+            src/main.zig src/platform src/platform.zig src/parse_budget.zig src/render/output.zig
+          )
+          if [[ -n "$BASE" ]] &&
+              git cat-file -e "$BASE^{commit}" 2>/dev/null &&
+              git diff --quiet "$BASE" HEAD -- "${platform_files[@]}"; then
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+              os='["ubuntu-24.04","windows-2022"]'
+            else
+              os='["ubuntu-24.04"]'
+            fi
+          fi
+          echo "os=$os" >> "$GITHUB_OUTPUT"
+
+  check:
+    needs: platforms
+    name: Zig ${{ matrix.zig }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        zig: ['0.17.1']
+        os: ${{ fromJSON(needs.platforms.outputs.os) }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ matrix.zig }}
+          use-cache: true
+          cache-size-limit: 2048
+      - run: zig build check --summary all
+      - run: zig build check -Doptimize=safe --summary all
+      - run: zig build -Doptimize=safe
+      - name: Exercise inherited pipes beyond the OS buffer
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk 'BEGIN { for (i = 0; i < 32768; i++) printf "abcdefgh" }' |
+            zig-out/bin/mdx format |
+            zig-out/bin/mdx markdown-to-html |
+            awk 'NR == 1 { ok = length == 262151 && /^<p>(abcdefgh)+<\/p>$/ }
+                 END { if (!ok || NR != 1) exit 1 }'
+      - name: Generate API reference
+        if: matrix.os == 'ubuntu-24.04'
+        run: zig build docs
